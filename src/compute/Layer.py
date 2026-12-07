@@ -8,6 +8,7 @@ from typing import Tuple, List
 from time import time
 
 import jsonschema
+import numpy as np
 
 from supervisely import ProjectMeta, TagMeta, ObjClass, Annotation, rand_str
 from src.compute.dtl_utils.item_descriptor import ImageDescriptor
@@ -37,6 +38,16 @@ def check_connection_name(connection_name):
     else:
         if connection_name[0] != "$" and connection_name != Layer.null:
             raise GraphError(f'Connection name should be "{Layer.null}" or start with "$".')
+
+
+# Upper bound on the decoded image data a non-batch node passes to the next node at once.
+MAX_OUTPUT_CHUNK_BYTES = 256 * 1024 * 1024
+
+
+def _decoded_image_nbytes(item_desc) -> int:
+    if isinstance(item_desc, ImageDescriptor) and isinstance(item_desc.item_data, np.ndarray):
+        return item_desc.item_data.nbytes
+    return 0
 
 
 class Layer:
@@ -635,23 +646,38 @@ class Layer:
                 tm = TinyTimer()
                 yield layer_outputs
         else:
+            # Outputs are passed on in chunks of decoded pixels rather than one list per batch,
+            # so a node that multiplies or enlarges images does not hold them all at once.
             layer_outputs = []
             # logger.debug(
             #     f"'{self.__class__.action}' doesn't have batch processing. Items will be processed 1 by 1."
             # )
+            chunk_bytes = 0
+            chunks_yielded = 0
+            elapsed = 0.0
             for data_el, ann in data_batch:
                 for layer_output in self.process((data_el, ann)):
                     layer_outputs.append(layer_output)
+                    chunk_bytes += _decoded_image_nbytes(layer_output[0])
+                    if chunk_bytes >= MAX_OUTPUT_CHUNK_BYTES:
+                        elapsed += tm.get_sec()
+                        chunks_yielded += 1
+                        yield layer_outputs
+                        tm = TinyTimer()
+                        layer_outputs = []
+                        chunk_bytes = 0
+            elapsed += tm.get_sec()
             global_timer.add_value(
                 {
                     "action_name": self.__class__.action,
                     "id": id(self),
                     "items_count": len(data_batch),
                 },
-                tm.get_sec(),
+                elapsed,
             )
             tm = TinyTimer()
-            yield layer_outputs
+            if len(layer_outputs) > 0 or chunks_yielded == 0:
+                yield layer_outputs
 
     @staticmethod
     def get_params(cls):
